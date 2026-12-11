@@ -1,0 +1,97 @@
+name: device-check-android
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/android.yml", "trigger-android.txt"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: a-fold-cover, size: 904x2316, dpi: 420, teacher: "0", font: "1" }
+          - { label: a-s-small, size: 1080x2340, dpi: 480, teacher: "0", font: "1" }
+          - { label: a-a-hd, size: 720x1600, dpi: 320, teacher: "0", font: "1" }
+          - { label: a-a-fhd, size: 1080x2340, dpi: 450, teacher: "0", font: "1" }
+          - { label: a-a-fhd-bigfont, size: 1080x2340, dpi: 450, teacher: "0", font: "1.3" }
+          - { label: a-s-ultra, size: 1440x3120, dpi: 600, teacher: "0", font: "1" }
+          - { label: a-flip, size: 1080x2640, dpi: 420, teacher: "0", font: "1" }
+          - { label: a-pixel, size: 1080x2400, dpi: 420, teacher: "0", font: "1" }
+          - { label: a-fold-main, size: 1812x2176, dpi: 420, teacher: "1", font: "1" }
+          - { label: a-tab-small, size: 800x1340, dpi: 213, teacher: "1", font: "1" }
+          - { label: a-tab-mid, size: 1200x1920, dpi: 240, teacher: "1", font: "1" }
+          - { label: a-tab-mid-bigfont, size: 1200x1920, dpi: 240, teacher: "0", font: "1.3" }
+          - { label: a-tab-plus, size: 1752x2800, dpi: 320, teacher: "1", font: "1" }
+          - { label: a-tab-ultra, size: 1848x2960, dpi: 320, teacher: "1", font: "1" }
+    env:
+      TAG: ${{ matrix.label }}-${{ github.run_id }}
+      PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: handshake
+        run: |
+          mkdir -p hs work out && cd hs
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out ../runner.key 2>/dev/null
+          openssl pkey -in ../runner.key -pubout -out runner.pub
+          git init -q && git checkout -q -b "k/$TAG" && git add runner.pub
+          git -c user.name=ci -c user.email=ci@localhost commit -qm k && git push -fq "$PUSH_URL" HEAD:"k/$TAG"
+      - name: prepare
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          SDK=$ANDROID_HOME
+          yes | $SDK/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          $SDK/cmdline-tools/latest/bin/sdkmanager "emulator" "platform-tools" "system-images;android-36;google_apis_playstore;x86_64" > /dev/null
+          echo no | $SDK/cmdline-tools/latest/bin/avdmanager create avd -n dev -k "system-images;android-36;google_apis_playstore;x86_64" -d pixel_7 > /dev/null
+          CFG=$HOME/.android/avd/dev.avd/config.ini
+          sed -i 's/^hw.keyboard=.*/hw.keyboard=no/; s/^hw.ramSize=.*/hw.ramSize=4096/' "$CFG"
+          (cd work && npm init -y > /dev/null && npm i @playwright/test@1 > /dev/null 2>&1)
+      - name: receive
+        run: |
+          for i in $(seq 1 160); do
+            git ls-remote --exit-code origin "refs/heads/p/$TAG" > /dev/null 2>&1 && break
+            sleep 15
+          done
+          git fetch -q origin "p/$TAG"
+          git show FETCH_HEAD:pass.enc > pass.enc
+          git show FETCH_HEAD:payload.enc > payload.enc
+          openssl pkeyutl -decrypt -inkey runner.key -pkeyopt rsa_padding_mode:oaep -in pass.enc -out pass.txt
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:pass.txt -in payload.enc | tar -xf - -C work
+          rm -f pass.txt pass.enc payload.enc
+      - name: run
+        env:
+          WM_SIZE: ${{ matrix.size }}
+          WM_DENSITY: ${{ matrix.dpi }}
+          FONT_SCALE: ${{ matrix.font }}
+        run: |
+          SDK=$ANDROID_HOME
+          export ADB=$SDK/platform-tools/adb
+          (nohup $SDK/emulator/emulator -avd dev -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -memory 4096 -cores 3 > out/emulator.log 2>&1 &)
+          $ADB wait-for-device
+          for i in $(seq 1 120); do [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break; sleep 5; done
+          sleep 20
+          node work/android.mjs work/config.json "${{ matrix.label }}" "${{ strategy.job-index }}" out "${{ matrix.teacher }}" > /dev/null 2>&1 || true
+          $ADB emu kill > /dev/null 2>&1 || true
+          echo done
+      - name: save
+        if: always()
+        run: |
+          rm -rf work runner.key
+          openssl rand -base64 48 | tr -d '\n' > rp.txt
+          tar -czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:rp.txt -out result.enc
+          openssl pkeyutl -encrypt -pubin -inkey hd.pub -pkeyopt rsa_padding_mode:oaep -in rp.txt -out rp.enc
+          rm -f rp.txt
+          mkdir r && mv result.enc rp.enc r/ && cd r
+          git init -q && git checkout -q -b "r/$TAG" && git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm r && git push -fq "$PUSH_URL" HEAD:"r/$TAG"
+          git push -q --delete "$PUSH_URL" "k/$TAG" "p/$TAG" > /dev/null 2>&1 || true

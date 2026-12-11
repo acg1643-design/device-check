@@ -78,11 +78,22 @@ jobs:
         run: |
           SDK=$ANDROID_HOME
           export ADB=$SDK/platform-tools/adb
-          (nohup $SDK/emulator/emulator -avd dev -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -memory 4096 -cores 3 > out/emulator.log 2>&1 &)
-          $ADB wait-for-device
-          for i in $(seq 1 120); do [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && break; sleep 5; done
-          sleep 20
-          node work/android.mjs work/config.json "${{ matrix.label }}" "${{ strategy.job-index }}" out "${{ matrix.teacher }}" > /dev/null 2>&1 || true
+          boot() {
+            $ADB emu kill > /dev/null 2>&1 || true; sleep 3
+            (nohup $SDK/emulator/emulator -avd dev -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -feature -Vulkan -no-snapshot -memory 4096 -cores 3 >> out/emulator.log 2>&1 &)
+            timeout 300 $ADB wait-for-device
+            for i in $(seq 1 120); do [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '')" = "1" ] && break; sleep 5; done
+            sleep 20
+          }
+          alive() { [ "$($ADB shell getprop sys.boot_completed 2>/dev/null | tr -d '')" = "1" ]; }
+          boot
+          for ph in "학생" "전체 화면 세로" "전체 화면 가로" "선생님"; do
+            for try in 1 2; do
+              alive || { echo "restart" >> out/phases.txt; boot; }
+              ONLY="$ph" timeout 2400 node work/android.mjs work/config.json "${{ matrix.label }}" "${{ strategy.job-index }}" out "${{ matrix.teacher }}" > /dev/null 2>&1 || true
+              if alive; then echo "$ph ok $try" >> out/phases.txt; break; else echo "$ph died $try" >> out/phases.txt; fi
+            done
+          done
           $ADB emu kill > /dev/null 2>&1 || true
           echo done
       - name: save

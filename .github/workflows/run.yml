@@ -8,20 +8,48 @@ permissions:
   contents: write
 
 jobs:
-  check:
+  list:
     runs-on: macos-15
-    timeout-minutes: 80
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          xcrun simctl list devices -j | python3 -c '
+          import json, re, sys
+          d = json.load(sys.stdin)["devices"]
+          keys = [k for k in d if ".iOS-" in k and any(x["isAvailable"] for x in d[k])]
+          ver = lambda k: [int(x) for x in k.split("iOS-")[1].split("-")]
+          keys.sort(key=ver)
+          latest = keys[-1]
+          old = [k for k in keys if k.split("iOS-")[1].startswith("18")]
+          inc = []
+          for x in d[latest]:
+              if x["isAvailable"] and x["name"].startswith(("iPad", "iPhone")):
+                  inc.append({"name": x["name"], "os": "latest"})
+          if old:
+              for x in d[old[-1]]:
+                  if x["isAvailable"] and (x["name"].startswith("iPad Air 11") or x["name"].startswith("iPad (") or x["name"] == "iPhone 16" or x["name"].startswith("iPhone SE")):
+                      inc.append({"name": x["name"], "os": "18"})
+          pads = 0
+          for i, e in enumerate(inc):
+              e["label"] = re.sub(r"[^a-z0-9]+", "-", (e["name"] + "-" + e["os"]).lower()).strip("-")
+              e["idx"] = i
+              t = e["name"].startswith("iPad") and e["os"] == "latest" and pads < 4
+              pads += 1 if t else 0
+              e["teacher"] = "1" if t else "0"
+          print("matrix=" + json.dumps({"include": inc}))
+          ' >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: list
+    runs-on: macos-15
+    timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - { label: ipad-mini, match: "iPad mini", os: latest, teacher: "1" }
-          - { label: ipad, match: "iPad (", os: latest, teacher: "1" }
-          - { label: ipad-air-13, match: "iPad Air 13", os: latest, teacher: "1" }
-          - { label: ipad-pro-11, match: "iPad Pro 11", os: latest, teacher: "1" }
-          - { label: ipad-air-ios18, match: "iPad Air 11|iPad Air", os: "18", teacher: "0" }
-          - { label: iphone-small, match: "iPhone 16e|iPhone SE|iPhone 17", os: latest, teacher: "0" }
-          - { label: iphone-large, match: "Pro Max|Plus", os: latest, teacher: "0" }
+      matrix: ${{ fromJSON(needs.list.outputs.matrix) }}
     env:
       TAG: ${{ matrix.label }}-${{ github.run_id }}
       PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}
@@ -32,7 +60,6 @@ jobs:
           node-version: 22
       - name: handshake
         run: |
-          # 이 러너만 가진 열쇠를 만들어 공개 열쇠만 올림 → 점검 내용은 그 열쇠로 잠가서 받음
           mkdir -p hs work out && cd hs
           openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out ../runner.key 2>/dev/null
           openssl pkey -in ../runner.key -pubout -out runner.pub
@@ -47,7 +74,7 @@ jobs:
           appium driver run xcuitest build-wda > /dev/null 2>&1 || true
       - name: receive
         run: |
-          for i in $(seq 1 120); do
+          for i in $(seq 1 400); do
             git ls-remote --exit-code origin "refs/heads/p/$TAG" > /dev/null 2>&1 && break
             sleep 15
           done
@@ -59,7 +86,7 @@ jobs:
           rm -f pass.txt pass.enc payload.enc
       - name: pick simulator
         env:
-          MATCH: ${{ matrix.match }}
+          NAME: ${{ matrix.name }}
           OS: ${{ matrix.os }}
         run: |
           xcrun simctl list devices -j | python3 -c '
@@ -70,13 +97,8 @@ jobs:
           if os.environ["OS"] != "latest":
               keys = [k for k in keys if k.split("iOS-")[1].startswith(os.environ["OS"])]
           rt = sorted(keys, key=ver)[-1]
-          hit = []
-          for p in os.environ["MATCH"].split("|"):
-              hit = [x for x in d[rt] if x["isAvailable"] and p in x["name"]]
-              if hit:
-                  break
+          hit = [x for x in d[rt] if x["isAvailable"] and x["name"] == os.environ["NAME"]]
           open("udid.txt", "w").write(hit[0]["udid"])
-          print(rt.split("SimRuntime.")[1], "/", hit[0]["name"])
           '
       - name: run
         env:
@@ -89,12 +111,11 @@ jobs:
           sleep 10
           (appium --port 4723 > out/appium.log 2>&1 &)
           for i in $(seq 1 30); do curl -sf http://127.0.0.1:4723/status > /dev/null && break; sleep 2; done
-          node work/run.mjs work/config.json "$UDID" "${{ matrix.label }}" "${{ strategy.job-index }}" out > /dev/null 2>&1 || true
+          node work/run.mjs work/config.json "$UDID" "${{ matrix.label }}" "${{ matrix.idx }}" out > /dev/null 2>&1 || true
           echo done
       - name: save
         if: always()
         run: |
-          # 결과는 저장소의 hd.pub(받는 쪽 공개 열쇠)로만 잠금 → 받는 PC 만 열 수 있음
           rm -rf work runner.key
           openssl rand -base64 48 | tr -d '\n' > rp.txt
           tar -czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:rp.txt -out result.enc

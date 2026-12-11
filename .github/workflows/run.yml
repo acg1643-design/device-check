@@ -1,0 +1,106 @@
+name: device-check
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: ipad-mini, match: "iPad mini", os: latest, teacher: "1" }
+          - { label: ipad, match: "iPad (", os: latest, teacher: "1" }
+          - { label: ipad-air-13, match: "iPad Air 13", os: latest, teacher: "1" }
+          - { label: ipad-pro-11, match: "iPad Pro 11", os: latest, teacher: "1" }
+          - { label: ipad-air-ios18, match: "iPad Air 11|iPad Air", os: "18", teacher: "0" }
+          - { label: iphone-small, match: "iPhone 16e|iPhone SE|iPhone 17", os: latest, teacher: "0" }
+          - { label: iphone-large, match: "Pro Max|Plus", os: latest, teacher: "0" }
+    env:
+      TAG: ${{ matrix.label }}-${{ github.run_id }}
+      PUSH_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: handshake
+        run: |
+          # 이 러너만 가진 열쇠를 만들어 공개 열쇠만 올림 → 점검 내용은 그 열쇠로 잠가서 받음
+          mkdir -p hs work out && cd hs
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out ../runner.key 2>/dev/null
+          openssl pkey -in ../runner.key -pubout -out runner.pub
+          git init -q && git checkout -q -b "k/$TAG" && git add runner.pub
+          git -c user.name=ci -c user.email=ci@localhost commit -qm k && git push -fq "$PUSH_URL" HEAD:"k/$TAG"
+      - name: prepare
+        run: |
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XC"
+          npm i -g appium > /dev/null 2>&1
+          appium driver install xcuitest > /dev/null 2>&1
+          appium driver run xcuitest build-wda > /dev/null 2>&1 || true
+      - name: receive
+        run: |
+          for i in $(seq 1 120); do
+            git ls-remote --exit-code origin "refs/heads/p/$TAG" > /dev/null 2>&1 && break
+            sleep 15
+          done
+          git fetch -q origin "p/$TAG"
+          git show FETCH_HEAD:pass.enc > pass.enc
+          git show FETCH_HEAD:payload.enc > payload.enc
+          openssl pkeyutl -decrypt -inkey runner.key -pkeyopt rsa_padding_mode:oaep -in pass.enc -out pass.txt
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass file:pass.txt -in payload.enc | tar -xf - -C work
+          rm -f pass.txt pass.enc payload.enc
+      - name: pick simulator
+        env:
+          MATCH: ${{ matrix.match }}
+          OS: ${{ matrix.os }}
+        run: |
+          xcrun simctl list devices -j | python3 -c '
+          import json, os, sys
+          d = json.load(sys.stdin)["devices"]
+          keys = [k for k in d if ".iOS-" in k and any(x["isAvailable"] for x in d[k])]
+          ver = lambda k: [int(x) for x in k.split("iOS-")[1].split("-")]
+          if os.environ["OS"] != "latest":
+              keys = [k for k in keys if k.split("iOS-")[1].startswith(os.environ["OS"])]
+          rt = sorted(keys, key=ver)[-1]
+          hit = []
+          for p in os.environ["MATCH"].split("|"):
+              hit = [x for x in d[rt] if x["isAvailable"] and p in x["name"]]
+              if hit:
+                  break
+          open("udid.txt", "w").write(hit[0]["udid"])
+          print(rt.split("SimRuntime.")[1], "/", hit[0]["name"])
+          '
+      - name: run
+        env:
+          TEACHER: ${{ matrix.teacher }}
+        run: |
+          UDID=$(cat udid.txt)
+          xcrun simctl boot "$UDID" || true
+          open -a Simulator --args -CurrentDeviceUDID "$UDID"
+          xcrun simctl bootstatus "$UDID" -b > /dev/null
+          sleep 10
+          (appium --port 4723 > out/appium.log 2>&1 &)
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:4723/status > /dev/null && break; sleep 2; done
+          node work/run.mjs work/config.json "$UDID" "${{ matrix.label }}" "${{ strategy.job-index }}" out > /dev/null 2>&1 || true
+          echo done
+      - name: save
+        if: always()
+        run: |
+          # 결과는 저장소의 hd.pub(받는 쪽 공개 열쇠)로만 잠금 → 받는 PC 만 열 수 있음
+          rm -rf work runner.key
+          openssl rand -base64 48 | tr -d '\n' > rp.txt
+          tar -czf - -C out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass file:rp.txt -out result.enc
+          openssl pkeyutl -encrypt -pubin -inkey hd.pub -pkeyopt rsa_padding_mode:oaep -in rp.txt -out rp.enc
+          rm -f rp.txt
+          mkdir r && mv result.enc rp.enc r/ && cd r
+          git init -q && git checkout -q -b "r/$TAG" && git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm r && git push -fq "$PUSH_URL" HEAD:"r/$TAG"
+          git push -q --delete "$PUSH_URL" "k/$TAG" "p/$TAG" > /dev/null 2>&1 || true

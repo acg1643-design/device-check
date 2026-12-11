@@ -50,9 +50,11 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
           SDK=$ANDROID_HOME
+          export ANDROID_AVD_HOME=$HOME/.android/avd && mkdir -p $ANDROID_AVD_HOME && echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> $GITHUB_ENV
           yes | $SDK/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
           $SDK/cmdline-tools/latest/bin/sdkmanager "emulator" "platform-tools" "system-images;android-36;google_apis_playstore;x86_64" > /dev/null
           echo no | $SDK/cmdline-tools/latest/bin/avdmanager create avd -n dev -k "system-images;android-36;google_apis_playstore;x86_64" -d pixel_7 > /dev/null
+          ls $ANDROID_AVD_HOME
           CFG=$HOME/.android/avd/dev.avd/config.ini
           sed -i 's/^hw.keyboard=.*/hw.keyboard=no/; s/^hw.ramSize=.*/hw.ramSize=4096/' "$CFG"
           (cd work && npm init -y > /dev/null && npm i @playwright/test@1 > /dev/null 2>&1)
